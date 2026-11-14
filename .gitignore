@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.local
+.DS_Store
+uploads/
+generated-images/
+__pycache__/
+*.pyc

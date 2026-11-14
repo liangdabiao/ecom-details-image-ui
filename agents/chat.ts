@@ -53,6 +53,44 @@ function makeSseQueue(): SseQueue {
   };
 }
 
+/**
+ * 兼容多种运行时形态解析请求体：对象（已解析）/ 字符串 / ReadableStream。
+ * EdgeOne Makers 不同版本对 request.body 的预处理不一致，这里统一兜底。
+ */
+async function parseJsonBody(request: any): Promise<Record<string, unknown>> {
+  const raw = request?.body;
+  if (!raw) return {};
+  if (typeof raw === "object" && typeof raw.pipe !== "function" && typeof raw.getReader !== "function") {
+    return raw as Record<string, unknown>;
+  }
+  try {
+    let text: string;
+    if (typeof raw === "string") {
+      text = raw;
+    } else if (typeof raw.getReader === "function") {
+      const reader = raw.getReader();
+      const chunks: Uint8Array[] = [];
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+      }
+      text = Buffer.concat(chunks).toString("utf-8");
+    } else {
+      text = await new Promise<string>((resolve, reject) => {
+        let data = "";
+        raw.on("data", (c: Buffer) => (data += c.toString("utf-8")));
+        raw.on("end", () => resolve(data));
+        raw.on("error", reject);
+      });
+    }
+    const parsed = JSON.parse(text);
+    return typeof parsed === "object" && parsed !== null ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 function explainFetchError(e: unknown): string {
   const err = e as Error & { cause?: { code?: string; hostname?: string; message?: string } };
   const cause = err.cause;
@@ -229,7 +267,7 @@ function inferExt(url: string): string {
 
 export async function onRequest(context: any) {
   const ctxEnv: Record<string, string | undefined> = context.env ?? {};
-  const body = context.request?.body ?? {};
+  const body = await parseJsonBody(context.request);
   const message = typeof body.message === "string" ? body.message.trim() : "";
   const imageKey: string | undefined =
     typeof body.imageKey === "string" && body.imageKey.startsWith("uploads/")
@@ -303,12 +341,12 @@ export async function onRequest(context: any) {
       {
         name: "generate_image",
         description:
-          "调用 Agnes Image 2.1 Flash 同步 API 生成单张电商图片。传入已应用 GPT-Image-2 全部 6 条铁律的最终英文 Prompt。工具会自动：POST 一次 → 拿到图片 URL → 下载 → 存入 Blob → 通过 SSE file_output 事件把公开 URL 推送给前端。一次只生成 1 张图。传入 imageKey 时走图生图（保留参考图构图），不传时走文生图。",
+          "调用 Agnes Image 2.1 Flash 同步 API 生成单张电商图片。传入已应用电商 Prompt 全部铁律的最终英文 Prompt。工具会自动：POST 一次 → 拿到图片 URL → 下载 → 存入 Blob → 通过 SSE file_output 事件把公开 URL 推送给前端。一次只生成 1 张图。传入 imageKey 时走图生图（保留参考图中的产品身份：颜色/材质/印花/版型，构图可变），不传时走文生图。",
         inputSchema: {
           prompt: z
             .string()
             .describe(
-              "最终图片 Prompt（建议英文）。必须已应用 GPT-Image-2 全部 6 条铁律：hex 颜色、数字占比、显式留白、否定清单、平台预留空间、3 层信息架构。图生图时必须在 prompt 末尾包含 'preserving the original composition and main subject layout'。",
+              "最终图片 Prompt（建议英文）。必须已应用电商 Prompt 全部铁律：hex 颜色、数字占比、显式留白、否定清单、平台预留空间、3 层信息架构。图生图时必须在 prompt 末尾包含 'preserving the original product identity, pattern, colors and material'（❌ 不要写 preserving the original composition，构图本来就要随场景改变）。",
             ),
           size: z
             .string()
@@ -366,7 +404,7 @@ export async function onRequest(context: any) {
                 type: "file_output",
                 filename,
                 url: publicUrl,
-                description: `${size} | elapsed=${elapsedSec}s | cost=$${(0.003).toFixed(4)}`,
+                description: `${size} | elapsed=${elapsedSec}s`,
               }),
             );
 
